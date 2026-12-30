@@ -12,12 +12,13 @@
   "scripts": {
     "watch": "ESBUILD_WATCH='true' ./build.js",
     "build": "node ./build.js",
+    "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "eslint": "eslint src/",
     "eslint:fix": "eslint --fix src/",
-    "stylelint": "stylelint src/*{.css,scss}",
-    "stylelint:fix": "stylelint --fix src/*{.css,scss}"
+    "stylelint": "stylelint 'src/**/*.{css,scss}'",
+    "stylelint:fix": "stylelint --fix 'src/**/*.{css,scss}'"
   },
   "devDependencies": {
     "@types/react": "18.3.13",
