@@ -1,6 +1,6 @@
-import { EnvVarDefinition } from '@snstac/cockpit-shared';
+import type { EnvVarDefinition } from '@snstac/cockpit-shared';
 
-export const CONF_PARAMS: Record<string, EnvVarDefinition> = {
+const definitions = {
 
     LOG_LEVEL: {
         type: 'enum',
@@ -275,4 +275,8 @@ export const CONF_PARAMS: Record<string, EnvVarDefinition> = {
         validation: /^(true|false|yes|no|1|0)$/i,
         required: false
     }
-};
+} satisfies Record<string, EnvVarDefinition>;
+
+export type ConfigKey = keyof typeof definitions;
+export const CONF_PARAMS: Record<ConfigKey, EnvVarDefinition> = definitions;
+export const configKeys = Object.keys(CONF_PARAMS) as ConfigKey[];

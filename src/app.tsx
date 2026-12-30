@@ -22,271 +22,168 @@ import { Checkbox } from '@patternfly/react-core';
 
 import cockpit from 'cockpit';
 
-import {
-    type DefaultEnvLine,
-    ServiceManagementCard,
-    TlsUploadCard,
-    type ToastMessage,
-    defaultFormFromConf,
-    mergeFormValues,
-    parseEnvDefault,
-    serializeEnvDefault,
-} from '@snstac/cockpit-shared';
+import type { ToastMessage } from '@snstac/cockpit-shared';
 
-import { CONF_PARAMS } from './conf';
+import { CONF_PARAMS, configKeys, type ConfigKey } from './conf';
+import { parseConfig, validateForm, type Form } from './config';
+import { controlService, errorMessage, poll, saveConfig, statusOutput, watchConfig, type Snapshot } from './backend';
+import { ServiceCard } from './ServiceCard';
+import { TlsCard } from './TlsCard';
 
 const _ = cockpit.gettext;
-
 const SERVICE_NAME = 'adsbcot';
-const CONFIG_FILE = `/etc/default/${SERVICE_NAME}`;
-const KNOWN_KEYS = new Set(Object.keys(CONF_PARAMS));
 
-function StatusOutput({ serviceName }: { serviceName: string }) {
-    const [statusOutput, setStatusOutput] = useState<string>('Loading...');
-    useEffect(() => {
-        let cancelled = false;
-        async function fetchStatus() {
-            try {
-                const out = await cockpit.spawn(
-                    ['systemctl', 'status', serviceName, '--no-pager'],
-                    { superuser: 'try' }
-                );
-                if (!cancelled) setStatusOutput(out);
-            } catch {
-                if (!cancelled) setStatusOutput(_('Failed to get status output.'));
-            }
-        }
-        fetchStatus();
-        const interval = setInterval(fetchStatus, 4000);
-        return () => {
-            cancelled = true;
-            clearInterval(interval);
-        };
-    }, [serviceName]);
+function StatusOutput() {
+    const [status, setStatus] = useState(_('Loading...'));
+    useEffect(() => poll(statusOutput, (output, error) => {
+        setStatus(output ?? _('Failed to get status: ') + error);
+    }), []);
+    return <pre className="adsbcot-status">{status}</pre>;
+}
+
+function Field({ name, value, onChange }: { name: ConfigKey; value: string; onChange: (value: string) => void }) {
+    const def = CONF_PARAMS[name];
+    const id = 'envvar-input-' + name;
+    const options = def.type === 'boolean' ? ['true', 'false'] : def.options;
+    if (options) {
+        // Never display the first option for an empty, alternate or invalid disk value.
+        const choices = def.required ? options : ['', ...options];
+        return (
+            <select id={id} value={value} onChange={ev => onChange(ev.target.value)}>
+                {!choices.includes(value) && <option value={value}>{value}</option>}
+                {choices.map(opt => <option key={opt} value={opt}>{opt || _('Empty')}</option>)}
+            </select>
+        );
+    }
     return (
-        <pre
-            style={{
-                background: '#222',
-                color: '#eee',
-                padding: '1em',
-                borderRadius: '4px',
-                fontSize: '0.95em',
-                overflowX: 'auto',
-                maxHeight: 300,
-            }}
-        >
-            {statusOutput}
-        </pre>
+        <input
+            id={id}
+            type={/PASSWORD|PASSPHRASE/.test(name) ? 'password' : 'text'}
+            inputMode={def.type === 'number' ? 'numeric' : 'text'}
+            value={value}
+            onChange={ev => onChange(ev.target.value)}
+            style={{ fontFamily: 'monospace' }}
+        />
     );
 }
 
 export const Application: React.FC = () => {
-    const [fileLines, setFileLines] = useState<DefaultEnvLine[]>([]);
-    const [envVarForm, setEnvVarForm] = useState<Record<string, string>>(() =>
-        defaultFormFromConf(CONF_PARAMS)
-    );
-    const [formErrors, setFormErrors] = useState<Record<string, string>>({});
-    const [configFileContents, setConfigFileContents] = useState<string>('');
-    const [configLoadError, setConfigLoadError] = useState<string | null>(null);
+    const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+    const [envVarForm, setEnvVarForm] = useState<Form>(() => parseConfig('').values);
+    const formErrors = validateForm(envVarForm);
+    const [configLoadError, setConfigLoadError] = useState('');
     const [dirty, setDirty] = useState(false);
-    const dirtyRef = useRef(false);
-    dirtyRef.current = dirty;
-
+    const editing = useRef(false);
     const [toast, setToast] = useState<ToastMessage | null>(null);
     const [saveBusy, setSaveBusy] = useState(false);
+    const [tlsBusy, setTlsBusy] = useState(false);
     const [saveAndRestart, setSaveAndRestart] = useState(false);
+    const disabled = !snapshot || !!configLoadError || saveBusy || tlsBusy;
 
     const [isConfigExpanded, setIsConfigExpanded] = useState(true);
     const [isDebugExpanded, setIsDebugExpanded] = useState(false);
     const [isAdvancedExpanded, setIsAdvancedExpanded] = useState(false);
 
     const [logsOutput, setLogsOutput] = useState<string>('');
-    const logFollowProcess = useRef<{ close?:() => void } | null>(null);
+    const logFollowProcess = useRef<cockpit.Spawn<string> | null>(null);
 
-    const applyContent = useCallback((content: string) => {
-        const { lines, values } = parseEnvDefault(content, KNOWN_KEYS);
-        setFileLines(lines);
-        setEnvVarForm(mergeFormValues(defaultFormFromConf(CONF_PARAMS), values));
-        setConfigFileContents(content);
-        setConfigLoadError(null);
+    const apply = useCallback((next: Snapshot) => {
+        setSnapshot(next);
+        setEnvVarForm(next.config.values);
+        setConfigLoadError('');
         setDirty(false);
+        editing.current = false;
     }, []);
 
-    const loadFromDisk = useCallback(async () => {
-        try {
-            const content = await cockpit.file(CONFIG_FILE, { superuser: 'try' }).read();
-            if (dirtyRef.current)
-                return;
-            applyContent(content);
-        } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (!dirtyRef.current) {
-                const empty = parseEnvDefault('', KNOWN_KEYS);
-                setFileLines(empty.lines);
-                setEnvVarForm(defaultFormFromConf(CONF_PARAMS));
-                setConfigLoadError(_('Failed to read configuration file: {error}.').replace('{error}', msg));
-                setConfigFileContents('');
-            }
-        }
-    }, [applyContent]);
+    useEffect(() => watchConfig(next => {
+        if (!editing.current) apply(next);
+        else setConfigLoadError('');
+    }, message => {
+        setConfigLoadError(_('Failed to load configuration: ') + message);
+    }), [apply]);
 
-    useEffect(() => {
-        loadFromDisk();
-    }, [loadFromDisk]);
-
-    useEffect(() => {
-        const watcher = cockpit.file(CONFIG_FILE, { superuser: 'try' }).watch(() => {
-            loadFromDisk();
-        });
-        return () => {
-            if (watcher && typeof watcher.remove === 'function') watcher.remove();
-        };
-    }, [loadFromDisk]);
-
-    function validateField(key: string, value: string): string {
-        const def = CONF_PARAMS[key];
-        if (!def)
-            return '';
-        if (def.required !== true && (value === '' || value == null))
-            return '';
-        if (def.validation && !def.validation.test(value))
-            return _('Invalid value');
-        if (def.type === 'number' && def.range) {
-            const num = Number(value);
-            if (isNaN(num) || num < def.range[0] || num > def.range[1]) {
-                return _('Value must be between ') + def.range[0] + ' and ' + def.range[1];
-            }
-        }
-        if (def.type === 'enum' && def.options && !def.options.includes(value))
-            return _('Invalid option');
-        return '';
-    }
-
-    function handleEnvVarChange(key: string, value: string) {
-        setEnvVarForm(prev => ({ ...prev, [key]: value }));
-        setFormErrors(prev => ({ ...prev, [key]: validateField(key, value) }));
+    function edit(changes: Partial<Form>) {
+        editing.current = true;
+        setEnvVarForm(prev => ({ ...prev, ...changes }));
         setDirty(true);
     }
 
-    const handleEnvVarFormSubmit = useCallback(
-        async (e: React.FormEvent) => {
-            e.preventDefault();
-            const errors: Record<string, string> = {};
-            for (const key of Object.keys(CONF_PARAMS)) {
-                const err = validateField(key, envVarForm[key]);
-                if (err) errors[key] = err;
-            }
-            setFormErrors(errors);
-            if (Object.keys(errors).length > 0) {
-                setToast({ variant: 'danger', title: _('Fix validation errors before saving.') });
-                return;
-            }
-
-            const newConfig = serializeEnvDefault(fileLines, envVarForm, CONF_PARAMS, '# Added by Cockpit ADSBCOT');
-            setSaveBusy(true);
-            try {
-                await cockpit
-                        .file(CONFIG_FILE, { superuser: 'try' })
-                        .replace(newConfig + (newConfig.endsWith('\n') ? '' : '\n'));
-                const parsed = parseEnvDefault(newConfig, KNOWN_KEYS);
-                setFileLines(parsed.lines);
-                setEnvVarForm(mergeFormValues(defaultFormFromConf(CONF_PARAMS), parsed.values));
-                setConfigFileContents(newConfig);
-                setDirty(false);
-                if (saveAndRestart) {
-                    try {
-                        await cockpit.spawn(['systemctl', 'restart', SERVICE_NAME], {
-                            superuser: 'try',
-                        });
-                        setToast({
-                            variant: 'success',
-                            title: _('Configuration saved and service restarted.'),
-                        });
-                    } catch (e: unknown) {
-                        const msg = e instanceof Error ? e.message : String(e);
-                        setToast({
-                            variant: 'warning',
-                            title: _('Saved, but restart failed: {0}').replace('{0}', msg),
-                        });
-                    }
-                } else {
-                    setToast({ variant: 'success', title: _('Configuration saved.') });
-                }
-            } catch (err: unknown) {
-                const msg = err instanceof Error ? err.message : String(err);
-                setToast({
-                    variant: 'danger',
-                    title: _('Failed to update configuration file: {0}').replace('{0}', msg),
-                });
-            } finally {
-                setSaveBusy(false);
-            }
-        },
-        [fileLines, envVarForm, saveAndRestart]
-    );
-
-    function showServiceLogs(): void {
-        cockpit
-                .spawn(['journalctl', '-u', SERVICE_NAME, '--no-pager', '--since', 'today'], {
-                    superuser: 'try',
-                })
-                .then((output: string) => {
-                    setLogsOutput(output || _('No logs found for this service.'));
-                })
-                .catch(() => {
-                    setLogsOutput(_('Failed to retrieve service logs.'));
-                });
-    }
-
-    function stopFollowingLogs(): void {
-        if (logFollowProcess.current && typeof logFollowProcess.current.close === 'function') {
-            logFollowProcess.current.close();
-            logFollowProcess.current = null;
-            setLogsOutput(_('Stopped following logs.'));
-        } else {
-            setLogsOutput(_('Not currently following logs.'));
-        }
-    }
-
-    function followServiceLogs(): void {
-        if (logFollowProcess.current) {
-            setLogsOutput(_('Already following logs.'));
+    async function handleEnvVarFormSubmit(event: React.FormEvent) {
+        event.preventDefault();
+        if (!snapshot || disabled) return;
+        const invalid = Object.keys(formErrors);
+        if (invalid.length) {
+            setToast({ variant: 'danger', title: _('Fix validation errors before saving: ') + invalid.join(', ') });
             return;
         }
-        setLogsOutput('');
-        const proc = cockpit.spawn(['journalctl', '-u', SERVICE_NAME, '-f', '--no-pager'], {
-            superuser: 'try',
-        });
-        logFollowProcess.current = proc;
-        proc.stream((data: string) => {
-            setLogsOutput(prev => prev + data);
-        });
-        proc.done(() => {
-            logFollowProcess.current = null;
-        });
-        proc.fail(() => {
-            setLogsOutput(_('Failed to follow logs.'));
-            logFollowProcess.current = null;
-        });
+        setSaveBusy(true);
+        editing.current = true;
+        try {
+            apply(await saveConfig(snapshot, envVarForm));
+            if (saveAndRestart) {
+                try {
+                    await controlService('restart');
+                    setToast({ variant: 'success', title: _('Configuration saved and service restarted.') });
+                } catch (err) {
+                    setToast({ variant: 'warning', title: _('Saved, but restart failed: ') + errorMessage(err) });
+                }
+            } else {
+                setToast({ variant: 'success', title: _('Configuration saved.') });
+            }
+        } catch (err) {
+            editing.current = dirty;
+            setToast({ variant: 'danger', title: _('Failed to update configuration file: ') + errorMessage(err) });
+        } finally {
+            setSaveBusy(false);
+        }
     }
 
-    useEffect(() => {
-        return () => {
-            if (logFollowProcess.current && typeof logFollowProcess.current.close === 'function')
-                logFollowProcess.current.close();
-        };
-    }, []);
+    async function showServiceLogs() {
+        if (logFollowProcess.current) return;
+        try {
+            const output = await cockpit.spawn(['journalctl', '-u', SERVICE_NAME, '--no-pager', '--since', 'today'], {
+                superuser: 'try', err: 'message',
+            });
+            if (!logFollowProcess.current) setLogsOutput(output || _('No logs found for this service.'));
+        } catch (err) {
+            setLogsOutput(_('Failed to retrieve service logs: ') + errorMessage(err));
+        }
+    }
 
-    const dismissToast = useCallback(() => setToast(null), []);
+    function stopFollowingLogs() {
+        const proc = logFollowProcess.current;
+        logFollowProcess.current = null;
+        proc?.close();
+        setLogsOutput(_('Stopped following logs.'));
+    }
 
-    const onTlsInstalled = useCallback((paths: { cert?: string; key?: string; ca?: string }) => {
-        setEnvVarForm(prev => ({
-            ...prev,
-            ...(paths.cert ? { PYTAK_TLS_CLIENT_CERT: paths.cert } : {}),
-            ...(paths.key ? { PYTAK_TLS_CLIENT_KEY: paths.key } : {}),
-            ...(paths.ca ? { PYTAK_TLS_CLIENT_CAFILE: paths.ca } : {}),
-        }));
-        setDirty(true);
+    function followServiceLogs() {
+        if (logFollowProcess.current) return;
+        setLogsOutput('');
+        try {
+            const proc = cockpit.spawn(['journalctl', '-u', SERVICE_NAME, '-f', '--no-pager'], {
+                superuser: 'try', err: 'message',
+            });
+            logFollowProcess.current = proc;
+            proc.stream(data => {
+                if (logFollowProcess.current === proc) setLogsOutput(prev => (prev + data).slice(-100000));
+            });
+            proc.fail(err => {
+                if (logFollowProcess.current === proc) setLogsOutput(_('Failed to follow logs: ') + errorMessage(err));
+            });
+            proc.always(() => {
+                if (logFollowProcess.current === proc) logFollowProcess.current = null;
+            });
+        } catch (err) {
+            logFollowProcess.current = null;
+            setLogsOutput(_('Failed to follow logs: ') + errorMessage(err));
+        }
+    }
+
+    useEffect(() => () => {
+        const proc = logFollowProcess.current;
+        logFollowProcess.current = null;
+        proc?.close();
     }, []);
 
     return (
@@ -300,7 +197,7 @@ export const Application: React.FC = () => {
                         <button
                             type="button"
                             className="pf-c-button pf-m-plain"
-                            onClick={dismissToast}
+                            onClick={() => setToast(null)}
                             aria-label={_('Dismiss')}
                         >
                             ×
@@ -309,14 +206,15 @@ export const Application: React.FC = () => {
                 />
             )}
 
-            <ServiceManagementCard serviceName={SERVICE_NAME} onToast={setToast} />
-
-            <TlsUploadCard
-                tlsDir="/etc/adsbcot/tls"
-                keyUser="adsbcot"
-                testIdPrefix="adsbcot"
-                onToast={setToast}
-                onInstalledPaths={onTlsInstalled}
+            <ServiceCard onToast={setToast} />
+            <TlsCard
+                disabled={disabled}
+                password={envVarForm.PYTAK_TLS_CLIENT_PASSWORD}
+                onBusy={setTlsBusy}
+                onInstalled={paths => {
+                    edit(paths);
+                    setToast({ variant: 'success', title: _('TLS files installed. Save the configuration to apply the paths.') });
+                }}
             />
 
             <Card
@@ -339,120 +237,64 @@ export const Application: React.FC = () => {
                     </CardTitle>
                 </CardHeader>
                 <CardExpandableContent>
-                    {configLoadError && <Alert variant="warning" title={configLoadError} />}
-                    <form onSubmit={handleEnvVarFormSubmit}>
-                        <div className="adsbcot-config-form-layout" data-testid="adsbcot-config-form-layout">
+                    {configLoadError && <Alert variant="danger" title={configLoadError} />}
+                    <form onSubmit={event => handleEnvVarFormSubmit(event)}>
+                        <fieldset disabled={disabled} className="adsbcot-config-form-layout" data-testid="adsbcot-config-form-layout">
                             <div className="adsbcot-config-body-scroll" data-testid="adsbcot-config-scroll">
                                 <DataList aria-label={_('Environment Variable Configuration')}>
-                                    {Object.entries(CONF_PARAMS).map(([key, def]) => (
-                                        <DataListItem key={key} aria-labelledby={`envvar-${key}`}>
-                                            <DataListItemRow>
-                                                <DataListItemCells
-                                            dataListCells={[
-                                                <DataListCell key="label">
-                                                    <label htmlFor={`envvar-input-${key}`}>
-                                                        <strong>{key}</strong>
-                                                        {def.required && (
-                                                            <span
-                                                                style={{ color: 'red', marginLeft: 8 }}
-                                                            >
-                                                                {_('Required')}
-                                                            </span>
-                                                        )}
-                                                        <div
-                                                            style={{ fontSize: '0.95em', color: '#888' }}
-                                                        >
-                                                            {def.description}
-                                                        </div>
-                                                        <div style={{ fontSize: 'smaller', color: '#888' }}>
-                                                            {_('Default')}: <code>{def.defaultValue}</code>
-                                                            {def.type === 'number' && def.range
-                                                                ? ` (${_('Range')}: ${def.range[0]} - ${def.range[1]})`
-                                                                : ''}
-                                                            {def.type === 'enum' && def.options
-                                                                ? ` (${_('Options')}: ${def.options.join(', ')})`
-                                                                : ''}
-                                                        </div>
-                                                    </label>
-                                                </DataListCell>,
-                                                <DataListCell key="input">
-                                                    {def.type === 'boolean'
-                                                        ? (
-                                                            <select
-                                                            id={`envvar-input-${key}`}
-                                                            value={envVarForm[key]}
-                                                            onChange={ev =>
-                                                                handleEnvVarChange(key, ev.target.value)}
-                                                            >
-                                                                <option value="true">{_('True')}</option>
-                                                                <option value="false">{_('False')}</option>
-                                                            </select>
-                                                        )
-                                                        : def.type === 'enum' && def.options
-                                                            ? (
-                                                                <select
-                                                            id={`envvar-input-${key}`}
-                                                            value={envVarForm[key]}
-                                                            onChange={ev =>
-                                                                handleEnvVarChange(key, ev.target.value)}
-                                                                >
-                                                                    {def.options.map(opt => (
-                                                                        <option key={opt} value={opt}>
-                                                                            {opt}
-                                                                        </option>
-                                                                    ))}
-                                                                </select>
-                                                            )
-                                                            : (
-                                                                <input
-                                                            id={`envvar-input-${key}`}
-                                                            type={
-                                                                def.type === 'number' ? 'number' : 'text'
-                                                            }
-                                                            value={envVarForm[key]}
-                                                            min={
-                                                                def.type === 'number' && def.range
-                                                                    ? def.range[0]
-                                                                    : undefined
-                                                            }
-                                                            max={
-                                                                def.type === 'number' && def.range
-                                                                    ? def.range[1]
-                                                                    : undefined
-                                                            }
-                                                            onChange={ev =>
-                                                                handleEnvVarChange(key, ev.target.value)}
-                                                            style={{ fontFamily: 'monospace' }}
-                                                                />
+                                    {configKeys.map(key => {
+                                        const def = CONF_PARAMS[key];
+                                        return (
+                                            <DataListItem key={key} aria-labelledby={`envvar-${key}`}>
+                                                <DataListItemRow>
+                                                    <DataListItemCells dataListCells={[
+                                                        <DataListCell key="label">
+                                                            <label id={`envvar-${key}`} htmlFor={`envvar-input-${key}`}>
+                                                                <strong>{key}</strong>
+                                                                {def.required && <span className="adsbcot-error"> {_('Required')}</span>}
+                                                                <div>{def.description}</div>
+                                                                <div>
+                                                                    {_('Default')}: <code>{def.defaultValue}</code>
+                                                                    {def.range && ` (${_('Range')}: ${def.range.join(' - ')})`}
+                                                                    {def.options && ` (${_('Options')}: ${def.options.join(', ')})`}
+                                                                </div>
+                                                            </label>
+                                                        </DataListCell>,
+                                                        <DataListCell key="input">
+                                                            <Field
+                                                                name={key}
+                                                                value={envVarForm[key]}
+                                                                onChange={value => edit({ [key]: value })}
+                                                            />
+                                                            {formErrors[key] && (
+                                                                <div className="adsbcot-error" role="alert">{formErrors[key]}</div>
                                                             )}
-                                                    {formErrors[key] && (
-                                                        <div style={{ color: 'red' }}>{formErrors[key]}</div>
-                                                    )}
-                                                </DataListCell>,
-                                            ]}
-                                                />
-                                            </DataListItemRow>
-                                        </DataListItem>
-                                    ))}
+                                                        </DataListCell>,
+                                                    ]}
+                                                    />
+                                                </DataListItemRow>
+                                            </DataListItem>
+                                        );
+                                    })}
                                 </DataList>
                             </div>
                             <div className="adsbcot-config-actions">
                                 <Checkbox
-                                id="adsbcot-save-restart"
-                                label={_('Restart adsbcot after save')}
-                                isChecked={saveAndRestart}
-                                onChange={(_ev, checked) => setSaveAndRestart(checked)}
+                                    id="adsbcot-save-restart"
+                                    label={_('Restart adsbcot after save')}
+                                    isChecked={saveAndRestart}
+                                    onChange={(_ev, checked) => setSaveAndRestart(checked)}
                                 />
                                 <button
-                                type="submit"
-                                className="pf-c-button pf-m-primary"
-                                style={{ marginTop: '1em', display: 'block' }}
-                                disabled={saveBusy}
+                                    type="submit"
+                                    className="pf-c-button pf-m-primary"
+                                    style={{ marginTop: '1em', display: 'block' }}
+                                    disabled={disabled}
                                 >
                                     {saveBusy ? _('Saving…') : _('Validate & Save')}
                                 </button>
                             </div>
-                        </div>
+                        </fieldset>
                     </form>
                 </CardExpandableContent>
             </Card>
@@ -473,7 +315,7 @@ export const Application: React.FC = () => {
                 <CardExpandableContent>
                     <CardBody>
                         <CardTitle>{_('Status Output')}</CardTitle>
-                        <StatusOutput serviceName={SERVICE_NAME} />
+                        {isDebugExpanded && <StatusOutput />}
                         <CardTitle>{_('Service Logs')}</CardTitle>
                         <div
                             style={{
@@ -485,7 +327,7 @@ export const Application: React.FC = () => {
                         >
                             <button
                                 type="button"
-                                className="pf-c-button pf-m-primary"
+                                    className="pf-c-button pf-m-primary"
                                 onClick={() => showServiceLogs()}
                             >
                                 {_('Show Logs')}
@@ -551,7 +393,7 @@ export const Application: React.FC = () => {
                                 minHeight: 100,
                             }}
                         >
-                            {configFileContents}
+                            {snapshot?.config.lines.join('\n')}
                         </pre>
                     </CardBody>
                 </CardExpandableContent>

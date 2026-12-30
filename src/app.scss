@@ -9,6 +9,35 @@
     margin-top: 1rem;
 }
 
+.adsbcot-service-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 1rem;
+    margin-block: 0.75rem;
+}
+
+.adsbcot-upload {
+    display: grid;
+    gap: 0.25rem;
+    margin-block-end: 0.75rem;
+}
+
+.adsbcot-expandable-card fieldset {
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+
+.adsbcot-error {
+    color: var(--pf-t--global--color--status--danger--default, #c9190b);
+}
+
+.adsbcot-status {
+    max-height: 300px;
+    padding: 1em;
+}
+
 /*
  * Configuration form: one bounded column so the parameter list scrolls but Validate & Save
  * always stays visible below it (flex scroll region + fixed footer).

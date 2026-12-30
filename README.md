@@ -12,6 +12,32 @@ TAK TLS certificates, and live status — no SSH required.
 
 Install the `.deb` from the GitHub Releases page, or `make install` compiles and installs the package in `/usr/local/share/cockpit/`.
 
+## Development checks
+
+Use Node 22.12+ on the Node 22 line, Python 3 and OpenSSL. Run `make pkg/lib`
+and `npm ci` once to fetch the pinned Cockpit sources and dependencies.
+After setup the checks below run offline, without a running Cockpit or systemd:
+
+```sh
+npm run typecheck
+npm run eslint -- --max-warnings 0
+npm run stylelint -- --max-warnings 0
+npm test
+python3 -B -m unittest discover -s test -p test_install_tls.py
+NODE_ENV=production npm run build
+```
+
+The editor supports single-line assignments. It preserves untouched lines and
+edits the last occurrence of a duplicate key. Resolve unterminated quotes or
+multiline continuations on disk before editing. Quote values that contain
+whitespace followed by `#` or `;` to distinguish them from inline comments.
+
+TLS uploads accept PEM certificates, certificate chains and private keys up
+to 1 MiB per file. Upload a new pair together, or select one half to validate
+against its installed counterpart. For encrypted PKCS#8 keys, enter the key
+password in the configuration form before installing. The host's Python SSL
+library checks parsing and key matching, not trust or expiration.
+
 ## The snstac TAK sensor ecosystem
 
 Different sensor, same workflow — pick the gateway for your application; most have a
